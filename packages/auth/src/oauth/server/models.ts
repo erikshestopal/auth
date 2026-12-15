@@ -258,6 +258,7 @@ export const makeAccessSchema = <
     subjectId: nonEmptySubject(subject),
     grantId: Random,
     clientId: Text,
+    grantType: Schema.optionalKey(Schema.Literal("client_credentials")),
     resource: Text,
     scopes: makeScopesSchema(scope),
     claims: Schema.optionalKey(AccessClaims),

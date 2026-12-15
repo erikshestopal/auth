@@ -1593,7 +1593,10 @@ const makeServer = <
    * It does not install, wrap or reimplement an MCP protocol server.
    * Use `securityLayer` for HttpApi groups.
    */
-  const middleware = (requiredScopes: ReadonlyArray<Scope>) =>
+  const middleware = (
+    requiredScopes: ReadonlyArray<Scope>,
+    options?: { readonly allowClientCredentials: boolean },
+  ) =>
     HttpRouter.middleware(
       Effect.gen(function* () {
         const server = yield* Service;
@@ -1630,7 +1633,10 @@ const makeServer = <
             if (access === "unavailable")
               return HttpServerResponse.empty({ status: 503, headers: noStore });
 
-            if (!requiredScopes.every((scope) => access.scopes.includes(scope)))
+            if (
+              (access.grantType === "client_credentials" && !options?.allowClientCredentials) ||
+              !requiredScopes.every((scope) => access.scopes.includes(scope))
+            )
               return HttpServerResponse.empty({
                 status: 403,
                 headers: { ...noStore, "www-authenticate": challenge("insufficient_scope") },
@@ -1661,7 +1667,9 @@ const makeServer = <
     const allOf = names(requirement.allOf);
     const anyOf = names(requirement.anyOf);
 
-    return allOf.every(isScope) && anyOf.every(isScope) ? { allOf, anyOf } : undefined;
+    return allOf.every(isScope) && anyOf.every(isScope)
+      ? { allOf, anyOf, allowClientCredentials: requirement.allowClientCredentials === true }
+      : undefined;
   };
 
   /** Implement `OAuthScope.RequireAccess` for `api` with the verification, deadline,
@@ -1749,6 +1757,7 @@ const makeServer = <
             }
 
             if (
+              (access.grantType === "client_credentials" && !required.allowClientCredentials) ||
               !required.allOf.every((scope) => access.scopes.includes(scope)) ||
               (required.anyOf.length !== 0 &&
                 !required.anyOf.some((scope) => access.scopes.includes(scope)))

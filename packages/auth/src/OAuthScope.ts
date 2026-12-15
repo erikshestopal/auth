@@ -34,7 +34,9 @@ type Entry<Scope extends OAuthScope> = Scope | Described<Scope>;
  * Challenges advertise `allOf` and the first `anyOf` scope, so list the narrowest
  * alternative first. Add `satisfies Requirement<Scope>` to check literal names.
  */
-export type Requirement<Scope extends OAuthScope = OAuthScope> =
+export type Requirement<Scope extends OAuthScope = OAuthScope> = {
+  readonly allowClientCredentials?: boolean;
+} & (
   | {
       readonly allOf: ReadonlyArray<Entry<Scope>>;
       readonly anyOf?: Arr.NonEmptyReadonlyArray<Entry<Scope>>;
@@ -42,7 +44,8 @@ export type Requirement<Scope extends OAuthScope = OAuthScope> =
   | {
       readonly allOf?: ReadonlyArray<Entry<Scope>>;
       readonly anyOf: Arr.NonEmptyReadonlyArray<Entry<Scope>>;
-    };
+    }
+);
 
 /** HttpApiGroup or HttpApiEndpoint scope requirement enforced by `RequireAccess`.
  * An endpoint's requirement replaces its group's; HttpApi-level requirements are rejected.
