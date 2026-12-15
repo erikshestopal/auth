@@ -1,3 +1,4 @@
+import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -264,6 +265,29 @@ const form = Effect.fnUntraced(function* (request: HttpServerRequest.HttpServerR
   return yield* parameters(new URLSearchParams(body.text + decoder.decode()));
 });
 
+const checkRevocable = Effect.fnUntraced(function* (
+  access: Redacted.Redacted<string>,
+  body: { readonly [key: string]: string },
+) {
+  if (!Schema.is(BearerToken)(Redacted.value(access))) return yield* Unavailable.make({});
+
+  const revocation = new URLSearchParams({
+    token: Redacted.value(access),
+    token_type_hint: "access_token",
+  });
+
+  for (const name of ["client_id", "client_secret", "client_assertion", "client_assertion_type"]) {
+    const value = body[name];
+
+    if (value !== undefined)
+      revocation.set(
+        name,
+        name === "client_assertion" ? "x".repeat(maximumClientAssertionLength) : value,
+      );
+  }
+  if (revocation.toString().length > maximumFormBytes) return yield* Unavailable.make({});
+});
+
 export interface Options {
   /** One authorization server per origin. HTTP is accepted only for loopback development. */
   readonly origin: string;
@@ -408,6 +432,21 @@ const makeServer = <
     Schema.decodeUnknownEffect(ScopesSchema)([...new Set(text.split(" "))]).pipe(
       Effect.mapError(() => reject("invalid_scope")),
     );
+
+  const grantedScopes = Effect.fnUntraced(function* (
+    requested: ReadonlyArray<Scope>,
+    approved: ReadonlyArray<Scope>,
+    denial: "invalid_scope" | "access_denied",
+  ) {
+    if (
+      new Set(approved).size !== approved.length ||
+      !approved.every((scope) => requested.includes(scope))
+    )
+      return yield* Unavailable.make({});
+    if (!Arr.isReadonlyArrayNonEmpty(approved)) return yield* reject(denial);
+
+    return approved;
+  });
 
   const paths = {
     authorize: `/oauth/${id}/authorize`,
@@ -1280,20 +1319,11 @@ const makeServer = <
                   ),
                 );
 
-              if (
-                new Set(decision.scopes).size !== decision.scopes.length ||
-                !decision.scopes.every((scope) => requested.includes(scope))
-              )
-                return yield* Unavailable.make({});
-              const [first, ...remaining] = decision.scopes;
+              const granted = yield* grantedScopes(requested, decision.scopes, "access_denied");
 
-              if (
-                first === undefined ||
-                (openId !== undefined && !decision.scopes.some((scope) => scope === "openid"))
-              )
+              if (openId !== undefined && !granted.some((scope) => scope === "openid"))
                 return yield* reject("access_denied");
 
-              const granted: readonly [Scope, ...Scope[]] = [first, ...remaining];
               const time = yield* now;
 
               const refreshEnabled =
@@ -1347,32 +1377,7 @@ const makeServer = <
                     })
                   : yield* encode("access", token.grantId, next.version, accessExpiry);
 
-              if (!Schema.is(BearerToken)(Redacted.value(access)))
-                return yield* Unavailable.make({});
-
-              // Reserve client authentication and a standard hint for revocation.
-              // Fresh assertions may differ from the exchange's assertion in size.
-              const revocation = new URLSearchParams({
-                token: Redacted.value(access),
-                token_type_hint: "access_token",
-              });
-
-              for (const name of [
-                "client_id",
-                "client_secret",
-                "client_assertion",
-                "client_assertion_type",
-              ]) {
-                const value = body[name];
-
-                if (value !== undefined)
-                  revocation.set(
-                    name,
-                    name === "client_assertion" ? "x".repeat(maximumClientAssertionLength) : value,
-                  );
-              }
-              if (revocation.toString().length > maximumFormBytes)
-                return yield* Unavailable.make({});
+              yield* checkRevocable(access, body);
 
               const refresh = refreshEnabled
                 ? yield* encode("refresh", token.grantId, next.version, next.expiresAtMillis)
