@@ -34,17 +34,21 @@ import * as OAuthScope from "../../OAuthScope";
 import { makeLocalVerifier } from "./access-token";
 import {
   makeAuthorization,
+  makeMachineDecisionSchema,
   makeOpenIdAuthorization,
   makeResultSchema,
+  type AuthorizeClient,
   type OpenIdAuthorizationResult,
   standardOpenIdScopes,
 } from "./authorization";
 import {
+  isMachine,
   makeClients,
   makeClientStore,
   matchesRedirect,
   MetadataConfiguration,
   type MetadataOptions,
+  type ResolvedClient,
 } from "./clients";
 import {
   defaultConsentRenderer,
@@ -63,6 +67,7 @@ import {
   Authorization,
   AuthorizationMetadata,
   Client,
+  MachineClient,
   reject,
   type Rejected,
   Url,
@@ -160,6 +165,12 @@ const AuthorizeQuery = Schema.Struct({
 
 const TokenRequest = Schema.Union([
   Schema.Struct({
+    grant_type: Schema.Literal("client_credentials"),
+    client_id: Text,
+    resource: Schema.optionalKey(Text),
+    scope: Schema.optionalKey(ScopeText),
+  }),
+  Schema.Struct({
     grant_type: Schema.Literal("authorization_code"),
     client_id: Text,
     resource: Schema.optionalKey(Url),
@@ -176,7 +187,10 @@ const TokenRequest = Schema.Union([
   }),
 ]).pipe(Schema.toTaggedUnion("grant_type"));
 
-type BrowserRequest = typeof TokenRequest.Type;
+type MachineRequest = typeof TokenRequest.cases.client_credentials.Type;
+type BrowserRequest =
+  | typeof TokenRequest.cases.authorization_code.Type
+  | typeof TokenRequest.cases.refresh_token.Type;
 type TokenForm = { readonly [key: string]: string };
 
 const Decision = Schema.Struct({ csrf: Random, decision: Schema.Literals(["approve", "deny"]) });
@@ -275,7 +289,7 @@ const form = Effect.fnUntraced(function* (request: HttpServerRequest.HttpServerR
 
 const checkRevocable = Effect.fnUntraced(function* (
   access: Redacted.Redacted<string>,
-  body: { readonly [key: string]: string },
+  body: TokenForm,
 ) {
   if (!Schema.is(BearerToken)(Redacted.value(access))) return yield* Unavailable.make({});
 
@@ -302,6 +316,7 @@ export interface Options {
   readonly resource: string;
   /** Static registrations; they take precedence over the server's Clients service. */
   readonly clients: ReadonlyArray<Client>;
+  readonly machineClients?: ReadonlyArray<MachineClient>;
   /** Enable public or private_key_jwt CIMD clients from these trusted HTTPS origins. */
   readonly clientMetadata?: MetadataOptions;
   /** Login must return to paths.authorize. Pending authorization stays in a private cookie. */
@@ -309,7 +324,10 @@ export interface Options {
   readonly keys: SigningKeyring;
 }
 
-export interface OpenIdOptions extends Omit<Options, "resource" | "clientMetadata"> {
+export interface OpenIdOptions extends Omit<
+  Options,
+  "resource" | "clientMetadata" | "machineClients"
+> {
   readonly identityKeys: IdentitySigningKeys;
   /** Explicit audience for application access. Defaults to this server's UserInfo endpoint. */
   readonly resource?: string;
@@ -352,6 +370,7 @@ interface ServerIdentity<
     HttpServerRequest.HttpServerRequest
   >;
   readonly openId?: Omit<OpenIdIdentity<Scope, Subject>, "current">;
+  readonly authorizeClient?: AuthorizeClient<Scope, Subject>;
   readonly authorize: (input: {
     readonly subjectId: Subject;
     readonly authentication: Authentication<Subject> | undefined;
@@ -393,6 +412,9 @@ const makeServer = <
   const AccessSchema = makeAccessSchema(ScopeSchema, SubjectSchema);
   const PublicAccessSchema = makeAccessSchema(ScopeSchema, binding.subject);
   const AuthorizationResult = makeResultSchema(ScopeSchema);
+
+  const MachineDecision = makeMachineDecisionSchema(ScopeSchema, SubjectType);
+
   const Clients = makeClientStore(id);
 
   const report = (cause: Cause.Cause<unknown>) =>
@@ -501,6 +523,7 @@ const makeServer = <
             origin: Origin.check(Schema.isMaxLength(256)),
             resource: Url.check(Schema.isMaxLength(512)),
             clients: Schema.Array(Client),
+            machineClients: Schema.Array(MachineClient),
             clientMetadata: Schema.optionalKey(MetadataConfiguration),
             loginPath: LoginPath,
             scopes: ScopesSchema,
@@ -518,6 +541,7 @@ const makeServer = <
           accessTokenFormat: options.accessTokenFormat ?? "opaque",
           accessTokenLifetimeMillis: options.accessTokenLifetimeMillis ?? 600_000,
           refreshTokens: options.refreshTokens ?? false,
+          machineClients: options.machineClients ?? [],
           clients: options.clients.map((client) => ({
             ...client,
             redirectUris: [...client.redirectUris],
@@ -534,7 +558,10 @@ const makeServer = <
           (options.identityKeys === undefined && resourceUrl.origin !== config.origin) ||
           resourceUrl.search ||
           config.loginPath === paths.authorize ||
-          new Set(config.clients.map((client) => client.clientId)).size !== config.clients.length ||
+          new Set([...config.clients, ...config.machineClients].map((client) => client.clientId))
+            .size !==
+            config.clients.length + config.machineClients.length ||
+          config.machineClients.some((client) => !client.scopes.every(Schema.is(ScopeSchema))) ||
           // Clients may request every declared scope at once.
           !Schema.is(ScopeText)(config.scopes.join(" ")) ||
           (config.accessTokenFormat === "jwt" &&
@@ -543,6 +570,21 @@ const makeServer = <
           return yield* ConfigurationError.make({});
 
         const store = yield* binding.Persistence;
+        const identity = yield* identitySource;
+
+        const machines =
+          identity.authorizeClient !== undefined && store.clientCredentials !== undefined
+            ? Option.some({
+                authorize: identity.authorizeClient,
+                persistence: store.clientCredentials,
+              })
+            : Option.none();
+
+        if (
+          (identity.authorizeClient !== undefined || config.machineClients.length > 0) &&
+          Option.isNone(machines)
+        )
+          return yield* ConfigurationError.make({});
 
         const clients = yield* makeClients(
           id,
@@ -551,6 +593,7 @@ const makeServer = <
           config.origin,
           `${config.origin}${paths.token}`,
           store,
+          Option.isSome(machines) ? config.machineClients : undefined,
         );
 
         const consentRenderer = Option.getOrElse(
@@ -563,7 +606,13 @@ const makeServer = <
           () => defaultOpenIdConsent<Subject>(),
         );
 
-        const identity = yield* identitySource;
+        const supportedGrants = [
+          "authorization_code",
+          ...(identity.openId === undefined || config.refreshTokens
+            ? ["refresh_token" as const]
+            : []),
+          ...(Option.isSome(machines) ? ["client_credentials" as const] : []),
+        ] as const;
 
         if ((identity.openId === undefined) !== (options.identityKeys === undefined))
           return yield* ConfigurationError.make({});
@@ -604,7 +653,7 @@ const makeServer = <
           issuer: Schema.Literal(config.origin),
           server: Schema.Literal(id),
           resource: Schema.Literal(config.resource),
-          kind: Schema.Literals(["consent", "code", "access", "refresh"]),
+          kind: Schema.Literals(["consent", "code", "access", "refresh", "client_credentials"]),
           grantId: Random,
           version: Random,
           expiresAtMillis: Schema.Natural,
@@ -772,6 +821,35 @@ const makeServer = <
         ) {
           const token = yield* decodeAccess(credential);
 
+          if (token.kind === "client_credentials") {
+            if (Option.isNone(machines)) return yield* InvalidToken.make({});
+            const record = yield* machines.value.persistence.get(namespace, token.grantId);
+
+            if (
+              !record ||
+              record.version !== token.version ||
+              record.expiresAtMillis !== token.expiresAtMillis
+            )
+              return yield* InvalidToken.make({});
+            const registration = yield* clients.machine(record.clientId);
+
+            if (
+              !registration ||
+              registration.registrationVersion !== record.registrationVersion ||
+              !record.scopes.every((scope) => registration.scopes.includes(scope))
+            )
+              return yield* InvalidToken.make({});
+
+            return yield* Schema.decodeEffect(AccessSchema)({
+              subjectId: record.subjectId,
+              grantId: token.grantId,
+              grantType: token.kind,
+              clientId: record.clientId,
+              resource: config.resource,
+              scopes: record.scopes,
+              ...(record.claims === undefined ? {} : { claims: record.claims }),
+            }).pipe(Effect.mapError(() => InvalidToken.make({})));
+          }
           if (token.kind !== "access") return yield* InvalidToken.make({});
           const { record } = yield* read(token);
 
@@ -792,11 +870,76 @@ const makeServer = <
           }).pipe(Effect.mapError(() => InvalidToken.make({})));
         });
 
-        const issueBrowser = Effect.fn("OAuthServer.issueBrowser")(function* (
-          query: BrowserRequest,
-          client: Client,
+        const issueMachine = Effect.fn("OAuthServer.issueMachine")(function* (
+          query: MachineRequest,
+          resolved: ResolvedClient,
           body: TokenForm,
         ) {
+          if (Option.isNone(machines) || !isMachine(resolved))
+            return yield* reject("unauthorized_client");
+          const { client } = resolved;
+          const { authorize, persistence } = machines.value;
+
+          if (query.resource !== config.resource) return yield* reject("invalid_target");
+          const ceiling = client.scopes;
+          const requested = yield* scopeList(query.scope ?? ceiling.join(" "));
+
+          if (!requested.every((scope) => ceiling.includes(scope)))
+            return yield* reject("invalid_scope");
+
+          const grantId = yield* random;
+          const version = yield* random;
+          const expiresAtMillis = (yield* now) + config.accessTokenLifetimeMillis;
+
+          const access = yield* encode("client_credentials", grantId, version, expiresAtMillis);
+
+          yield* checkRevocable(access, body);
+
+          const record = yield* persistence.issue(
+            namespace,
+            grantId,
+            Effect.gen(function* () {
+              const result = yield* authorize({
+                clientId: client.clientId,
+                resource: config.resource,
+                scopes: requested,
+              });
+
+              if (result === undefined) return yield* reject("unauthorized_client");
+
+              const decision = yield* Schema.decodeEffect(MachineDecision)(result).pipe(
+                Effect.mapError(() => Unavailable.make({})),
+              );
+
+              if (decision.registrationVersion !== client.registrationVersion)
+                return yield* reject("invalid_client");
+
+              return {
+                ...decision,
+                clientId: client.clientId,
+                scopes: yield* grantedScopes(requested, decision.scopes, "invalid_scope"),
+                version,
+                expiresAtMillis,
+              };
+            }),
+          );
+
+          return TokenResponse.make({
+            access_token: Redacted.value(access),
+            token_type: "Bearer",
+            expires_in: Math.floor(config.accessTokenLifetimeMillis / 1000),
+            scope: record.scopes.join(" "),
+          });
+        });
+
+        const issueBrowser = Effect.fn("OAuthServer.issueBrowser")(function* (
+          query: BrowserRequest,
+          resolved: ResolvedClient,
+          body: TokenForm,
+        ) {
+          if (isMachine(resolved)) return yield* reject("unauthorized_client");
+          const { client } = resolved;
+
           if (client.grantTypes !== undefined && !client.grantTypes.includes(query.grant_type))
             return yield* reject("unauthorized_client");
           if (
@@ -1106,10 +1249,7 @@ const makeServer = <
                   token_endpoint: `${config.origin}${paths.token}`,
                   revocation_endpoint: `${config.origin}${paths.revoke}`,
                   response_types_supported: ["code"],
-                  grant_types_supported:
-                    openId === undefined || config.refreshTokens
-                      ? ["authorization_code", "refresh_token"]
-                      : ["authorization_code"],
+                  grant_types_supported: supportedGrants,
                   token_endpoint_auth_methods_supported: [
                     "none",
                     "client_secret_basic",
@@ -1428,32 +1568,34 @@ const makeServer = <
             if (web.method === "POST" && url.pathname === paths.token) {
               const body = yield* form(request);
 
-              const client = yield* clients.authenticate(
+              const resolved = yield* clients.authenticate(
                 body,
                 web.headers.get("authorization"),
                 `${config.origin}${paths.token}`,
               );
 
               if (body.grant_type === undefined) return yield* reject();
-              if (
-                (openId !== undefined &&
-                  !config.refreshTokens &&
-                  body.grant_type !== "authorization_code") ||
-                (body.grant_type !== "authorization_code" && body.grant_type !== "refresh_token")
-              )
+              if (!supportedGrants.some((grant) => grant === body.grant_type))
                 return yield* reject("unsupported_grant_type");
 
               const query = yield* Schema.decodeUnknownEffect(TokenRequest)({
                 ...body,
-                client_id: client.clientId,
+                client_id: resolved.client.clientId,
               }).pipe(Effect.mapError(() => reject()));
 
-              return json(yield* issueBrowser(query, client, body));
+              const result = yield* TokenRequest.match(query, {
+                client_credentials: (grant) => issueMachine(grant, resolved, body),
+                authorization_code: (grant) => issueBrowser(grant, resolved, body),
+                refresh_token: (grant) => issueBrowser(grant, resolved, body),
+              });
+
+              return json(result);
             }
+
             if (web.method === "POST" && url.pathname === paths.revoke) {
               const input = yield* form(request);
 
-              const client = yield* clients.authenticate(
+              const resolved = yield* clients.authenticate(
                 input,
                 web.headers.get("authorization"),
                 `${config.origin}${paths.revoke}`,
@@ -1461,7 +1603,7 @@ const makeServer = <
 
               const query = yield* Schema.decodeUnknownEffect(Revocation)({
                 ...input,
-                client_id: client.clientId,
+                client_id: resolved.client.clientId,
               }).pipe(Effect.mapError(() => reject()));
 
               const token = yield* decode(Redacted.make(query.token)).pipe(
@@ -1489,7 +1631,20 @@ const makeServer = <
                   ),
               );
 
-              if (token && (token.kind === "access" || token.kind === "refresh")) {
+              if (token?.kind === "client_credentials" && Option.isSome(machines)) {
+                const record = yield* machines.value.persistence.get(namespace, token.grantId);
+
+                if (
+                  record &&
+                  (!isMachine(resolved) || record.clientId !== resolved.client.clientId)
+                )
+                  return yield* reject("invalid_grant");
+                if (record) yield* store.revoke(namespace, token.grantId);
+              } else if (
+                token &&
+                (token.kind === "access" || token.kind === "refresh") &&
+                !isMachine(resolved)
+              ) {
                 const record = yield* store.get(namespace, token.grantId);
 
                 if (record?.authorization.clientId === query.client_id)
@@ -1831,6 +1986,9 @@ export const makeOAuthServer = <
           subjectId === undefined ? undefined : { subjectId },
         ),
         authorize: ({ authentication: _, ...grant }) => authorization.authorize(grant),
+        ...(authorization.authorizeClient === undefined
+          ? {}
+          : { authorizeClient: authorization.authorizeClient }),
       };
 
       return source;

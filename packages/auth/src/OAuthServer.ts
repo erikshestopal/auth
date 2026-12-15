@@ -24,6 +24,7 @@ import {
 import {
   makeAccessSchema,
   makeAuthenticationSchema,
+  makeMachineRecordSchema,
   makeRecordSchema,
   Scope,
   type Access as ServerAccess,
@@ -55,6 +56,9 @@ export type Authentication = ServerAuthentication<SubjectId>;
 export const Record = /* @__PURE__ */ makeRecordSchema(SubjectId);
 
 export type Record = ServerRecord<SubjectId>;
+
+export const MachineRecord = /* @__PURE__ */ makeMachineRecordSchema(SubjectId);
+export type MachineRecord = typeof MachineRecord.Type;
 
 export const Access = /* @__PURE__ */ makeAccessSchema(Scope, SubjectId);
 
@@ -240,6 +244,7 @@ export {
   OpenIdProfile,
   AssertionReceipt,
   Client,
+  MachineClient,
   ConfigurationError,
   InvalidToken,
   Unavailable,

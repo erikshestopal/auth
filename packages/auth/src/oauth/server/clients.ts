@@ -23,8 +23,10 @@ import {
   Client,
   ClientAssertion,
   ConfigurationError,
+  MachineClient,
   type PersistenceService,
   RedirectUri,
+  type Rejected,
   Text,
   maximumClientAssertionLength,
   Unavailable,
@@ -214,8 +216,22 @@ export const makeClientStore = <const Id extends string>(id: Id) =>
       readonly get: (
         clientId: string,
       ) => Effect.Effect<Omit<Client, "clientSecret"> | undefined, Unavailable>;
+      readonly getMachine?: (
+        clientId: string,
+      ) => Effect.Effect<
+        (MachineClient & { readonly clientSecret?: never }) | undefined,
+        Unavailable
+      >;
     }
   >()(`effect-auth/OAuthServer/${id}/Clients`);
+
+export const ResolvedClient = Schema.TaggedUnion({
+  Browser: { client: Client },
+  Machine: { client: MachineClient },
+});
+
+export type ResolvedClient = typeof ResolvedClient.Type;
+export const isMachine = ResolvedClient.isAnyOf(["Machine"]);
 
 export const makeClients = Effect.fnUntraced(function* (
   id: string,
@@ -224,11 +240,18 @@ export const makeClients = Effect.fnUntraced(function* (
   issuer: string,
   tokenEndpoint: string,
   store: Pick<PersistenceService, "consumeAssertion">,
+  machineClients: ReadonlyArray<MachineClient> | undefined,
 ) {
   // Keys compare by identifier, so this is the server's `Clients` service.
   const registrations = yield* Effect.serviceOption(makeClientStore(id));
+  const machines = machineClients ?? [];
 
-  if (clients.length === 0 && metadata === undefined && Option.isNone(registrations))
+  if (
+    clients.length === 0 &&
+    machines.length === 0 &&
+    metadata === undefined &&
+    Option.isNone(registrations)
+  )
     return yield* ConfigurationError.make({});
   // The network dependency is explicit in the server Layer, including when disabled.
   const http = HttpClient.withScope(yield* HttpClient.HttpClient);
@@ -253,7 +276,7 @@ export const makeClients = Effect.fnUntraced(function* (
 
   const secrets = new Map<string, Uint8Array>();
 
-  for (const client of clients) {
+  for (const client of [...clients, ...machines]) {
     if (client.clientAssertion?.jwksUri !== undefined)
       yield* Schema.decodeEffect(KeyUrl)(client.clientAssertion.jwksUri).pipe(
         Effect.mapError(() => ConfigurationError.make({})),
@@ -395,6 +418,32 @@ export const makeClients = Effect.fnUntraced(function* (
     return client;
   });
 
+  const machine = Effect.fnUntraced(function* (id: string) {
+    const registered = machines.find((client) => client.clientId === id);
+
+    if (registered !== undefined) return registered;
+    const lookup = Option.getOrUndefined(registrations)?.getMachine;
+
+    if (lookup === undefined || !Schema.is(Text)(id) || clients.some((c) => c.clientId === id))
+      return undefined;
+    const row = yield* lookup(id);
+
+    if (row === undefined) return undefined;
+
+    const client = yield* Schema.decodeEffect(MachineClient, { onExcessProperty: "error" })(
+      row,
+    ).pipe(Effect.mapError(() => Unavailable.make({})));
+
+    if (
+      client.clientSecret !== undefined ||
+      client.clientAssertion?.jwksUri !== undefined ||
+      client.clientId !== id
+    )
+      return yield* Unavailable.make({});
+
+    return client;
+  });
+
   const resolve = Effect.fnUntraced(function* (id: string) {
     const registered = clients.find((client) => client.clientId === id);
 
@@ -467,7 +516,7 @@ export const makeClients = Effect.fnUntraced(function* (
   });
 
   const verifyAssertion = Effect.fnUntraced(function* (
-    client: Client,
+    client: Client | MachineClient,
     assertion: string,
     endpoint: string,
   ) {
@@ -526,6 +575,18 @@ export const makeClients = Effect.fnUntraced(function* (
       return yield* reject("invalid_client");
   });
 
+  const lookup = Effect.fnUntraced(function* (
+    id: string,
+  ): Effect.fn.Return<ResolvedClient, Unavailable | Rejected> {
+    if (machineClients !== undefined) {
+      const client = yield* machine(id);
+
+      if (client !== undefined) return { _tag: "Machine", client };
+    }
+
+    return { _tag: "Browser", client: yield* resolve(id) };
+  });
+
   const authenticate = Effect.fnUntraced(function* (
     body: Readonly<Record<string, string>>,
     header: string | null,
@@ -555,11 +616,11 @@ export const makeClients = Effect.fnUntraced(function* (
           unverified.claims,
         ).pipe(Effect.mapError(() => reject("invalid_client")))).sub;
       }
-      const client = yield* resolve(id);
+      const resolved = yield* lookup(id);
 
-      yield* verifyAssertion(client, assertion, endpoint);
+      yield* verifyAssertion(resolved.client, assertion, endpoint);
 
-      return client;
+      return resolved;
     }
     if (header !== null) {
       if (secret !== undefined) return yield* reject();
@@ -587,9 +648,16 @@ export const makeClients = Effect.fnUntraced(function* (
       [id, secret] = credentials;
     }
     if (id === undefined) return yield* reject("invalid_client");
-    const client = yield* resolve(id);
+    const resolved = yield* lookup(id);
+    const { client } = resolved;
 
     if (client.clientAssertion !== undefined) return yield* reject("invalid_client");
+    if (
+      isMachine(resolved) &&
+      (resolved.client.tokenEndpointAuthMethod ?? "client_secret_basic") !==
+        (header === null ? "client_secret_post" : "client_secret_basic")
+    )
+      return yield* reject("invalid_client");
 
     if (client.clientSecret === undefined && client.clientSecretDigest === undefined) {
       if (secret !== undefined || header !== null) return yield* reject("invalid_client");
@@ -629,12 +697,12 @@ export const makeClients = Effect.fnUntraced(function* (
         return yield* reject("invalid_client");
     }
 
-    return client;
+    return resolved;
   });
 
   // Trust follows the source that resolved this exact client object, never its ID shape.
   const source = (client: Client) =>
     clients.includes(client) ? "static" : discovered.has(client) ? "metadata" : "stored";
 
-  return { resolve, authenticate, source };
+  return { resolve, authenticate, source, machine };
 });

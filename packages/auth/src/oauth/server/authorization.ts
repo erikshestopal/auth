@@ -8,6 +8,7 @@ import {
   AccessClaims,
   type Authentication,
   Scope,
+  Text,
   maximumScopes,
   type Unavailable,
 } from "./models";
@@ -41,6 +42,26 @@ export interface AuthorizationInput<Scope extends OAuthScope.OAuthScope> {
   readonly grantType: "authorization_code" | "refresh_token";
 }
 
+export const makeMachineDecisionSchema = <
+  Scope extends OAuthScope.OAuthScope,
+  Subject extends string,
+>(
+  scope: Schema.Codec<Scope, string>,
+  subject: Schema.Codec<Subject, Subject>,
+) =>
+  Schema.Struct({
+    ...makeResultSchema(scope).fields,
+    subjectId: subject,
+    registrationVersion: Text,
+  });
+
+export type AuthorizeClient<Scope extends OAuthScope.OAuthScope, Subject extends string> = (
+  input: Omit<AuthorizationInput<Scope>, "grantType">,
+) => Effect.Effect<
+  ReturnType<typeof makeMachineDecisionSchema<Scope, Subject>>["Type"] | undefined,
+  Unavailable
+>;
+
 export const makeAuthorization = <
   const Id extends string,
   Scope extends OAuthScope.OAuthScope,
@@ -61,6 +82,7 @@ export const makeAuthorization = <
       readonly authorize: (
         input: AuthorizationInput<Scope> & { readonly subjectId: Subject },
       ) => Effect.Effect<OpenIdAuthorizationResult<Scope>, Unavailable>;
+      readonly authorizeClient?: AuthorizeClient<Scope, Subject>;
     }
   >()(`effect-auth/OAuthServer/${id}/Authorization`);
 

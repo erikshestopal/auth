@@ -120,6 +120,50 @@ export const Client = Schema.Struct({
 
 export type Client = typeof Client.Type;
 
+const MachineScopes = Scopes.check(
+  Schema.isUnique(),
+  Schema.makeFilter(
+    (scopes) =>
+      scopes.every(
+        (scope) =>
+          !["openid", "profile", "email", "phone", "address", "offline_access"].includes(scope),
+      ),
+    { expected: "machine scopes without OpenID or offline access" },
+  ),
+  Schema.makeFilter((scopes) => Schema.is(ScopeText)(scopes.join(" ")), {
+    expected: "scopes within the serialized scope limit",
+  }),
+);
+
+const machine = {
+  clientId: Text,
+  registrationVersion: Text,
+  scopes: MachineScopes,
+  clientSecret: Schema.optionalKey(Schema.Never),
+  clientSecretDigest: Schema.optionalKey(Schema.Never),
+  clientAssertion: Schema.optionalKey(Schema.Never),
+};
+
+const secretMethod = Schema.optionalKey(
+  Schema.Literals(["client_secret_basic", "client_secret_post"]),
+);
+
+export const MachineClient = Schema.Union([
+  Schema.Struct({
+    ...machine,
+    clientSecret: Schema.Redacted(Text, { disallowJsonEncode: true }),
+    tokenEndpointAuthMethod: secretMethod,
+  }),
+  Schema.Struct({ ...machine, clientSecretDigest: Random, tokenEndpointAuthMethod: secretMethod }),
+  Schema.Struct({
+    ...machine,
+    clientAssertion: ClientAssertion,
+    tokenEndpointAuthMethod: Schema.optionalKey(Schema.Never),
+  }),
+]);
+
+export type MachineClient = typeof MachineClient.Type;
+
 /** Private transport payloads: never expose tokens as public workflow results. */
 export const TokenResponse = Schema.Struct({
   access_token: BearerToken,
@@ -138,7 +182,9 @@ export const AuthorizationMetadata = Schema.Struct({
   token_endpoint: Text,
   revocation_endpoint: Text,
   response_types_supported: Schema.Array(Schema.Literal("code")),
-  grant_types_supported: Schema.Array(Schema.Literals(["authorization_code", "refresh_token"])),
+  grant_types_supported: Schema.Array(
+    Schema.Literals(["authorization_code", "refresh_token", "client_credentials"]),
+  ),
   token_endpoint_auth_methods_supported: Schema.Array(
     Schema.Literals(["none", "client_secret_basic", "client_secret_post", "private_key_jwt"]),
   ),
@@ -247,6 +293,21 @@ export type Record<Subject extends string = string> = ReturnType<
   typeof makeRecordSchema<Schema.Codec<Subject, string>>
 >["Type"];
 
+export const makeMachineRecordSchema = <S extends Schema.Codec<string, string>>(subject: S) =>
+  Schema.Struct({
+    version: Random,
+    expiresAtMillis: Schema.Natural,
+    clientId: Text,
+    registrationVersion: Text,
+    subjectId: nonEmptySubject(subject),
+    scopes: MachineScopes,
+    claims: Schema.optionalKey(AccessClaims),
+  });
+
+export type MachineRecord<Subject extends string = string> = ReturnType<
+  typeof makeMachineRecordSchema<Schema.Codec<Subject, string>>
+>["Type"];
+
 export const makeAccessSchema = <
   Scope extends OAuthScope.OAuthScope,
   S extends Schema.Codec<string, string>,
@@ -279,6 +340,17 @@ export const AssertionReceipt = Schema.Struct({
 export type AssertionReceipt = typeof AssertionReceipt.Type;
 
 export interface PersistenceService<Subject extends string = string> {
+  readonly clientCredentials?: {
+    readonly get: (
+      namespace: string,
+      id: string,
+    ) => Effect.Effect<MachineRecord<Subject> | undefined, Unavailable>;
+    readonly issue: (
+      namespace: string,
+      id: string,
+      prepare: Effect.Effect<MachineRecord<Subject>, Rejected | Unavailable>,
+    ) => Effect.Effect<MachineRecord<Subject>, Rejected | Unavailable>;
+  };
   /** Atomically consume (issuer namespace, receipt id) once, across processes.
    * Retain through expiresAtMillis. An unknown commit outcome must fail closed;
    * never retry the insert or release a consumed receipt after a later failure.
