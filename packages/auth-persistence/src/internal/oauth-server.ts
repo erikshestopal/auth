@@ -1,4 +1,10 @@
-import { AssertionReceipt, Persistence, Record, Unavailable } from "@yielded/auth/OAuthServer";
+import {
+  AssertionReceipt,
+  MachineRecord,
+  Persistence,
+  Record,
+  Unavailable,
+} from "@yielded/auth/OAuthServer";
 import { reportPersistenceFailure } from "@yielded/auth/Persistence";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -12,6 +18,7 @@ import { executeSqlChange } from "./sql-change";
 import { requireStandalone } from "./standalone";
 
 const codec = Schema.fromJsonString(Record);
+const machineCodec = Schema.fromJsonString(MachineRecord);
 
 const Row = Schema.Struct({
   payload: Schema.String,
@@ -101,7 +108,63 @@ const layer = Layer.effect(
         orElse: () => sql`${insert} ${conflict}`.pipe(Effect.map((rows) => rows.length === 1)),
       });
 
+    const getRow = Effect.fnUntraced(function* (namespace: string, id: string) {
+      yield* standalone;
+
+      const rows =
+        yield* sql`SELECT payload, version, revoked FROM yielded_oauth_server WHERE namespace = ${namespace} AND grant_id = ${id}`;
+
+      if (rows.length === 0) return undefined;
+      if (rows.length !== 1) return yield* Unavailable.make({});
+
+      return yield* Schema.decodeUnknownEffect(Row)(rows[0]);
+    });
+
+    const insert = (
+      namespace: string,
+      id: string,
+      record: Pick<Record, "version" | "expiresAtMillis">,
+      payload: string,
+      revoked: 0 | 1,
+    ) =>
+      claim(
+        sql`INSERT INTO yielded_oauth_server (namespace, grant_id, version, revoked, expires_at_millis, payload) VALUES (${namespace}, ${id}, ${record.version}, ${revoked}, ${record.expiresAtMillis}, ${payload})`,
+        sql`ON CONFLICT (namespace, grant_id) DO NOTHING RETURNING version`,
+      );
+
+    const clientCredentials: NonNullable<Persistence["Service"]["clientCredentials"]> = {
+      get: Effect.fn("OAuthServerPersistence.clientCredentials.get")(function* (namespace, id) {
+        const row = yield* getRow(namespace, id);
+
+        if (!row || row.revoked === 1) return undefined;
+        const record = yield* Schema.decodeEffect(machineCodec)(row.payload);
+
+        if (record.version !== row.version) return yield* Unavailable.make({});
+
+        return record;
+      }, failure),
+      issue: Effect.fn("OAuthServerPersistence.clientCredentials.issue")(
+        function* (namespace, id, prepare) {
+          yield* standalone;
+
+          return yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const record = yield* prepare;
+              const payload = yield* Schema.encodeEffect(machineCodec)(record);
+
+              if (!(yield* insert(namespace, id, record, payload, 0)))
+                return yield* Unavailable.make({});
+
+              return record;
+            }),
+          );
+        },
+        Effect.catchTag(["SqlError", "SchemaError"], (error) => failure(Effect.fail(error))),
+      ),
+    };
+
     return Persistence.of({
+      ...(sql.driver === "d1" ? {} : { clientCredentials }),
       consumeAssertion: Effect.fn("OAuthServerPersistence.consumeAssertion")(function* (
         namespace,
         input,
@@ -115,14 +178,9 @@ const layer = Layer.effect(
         );
       }, failure),
       get: Effect.fn("OAuthServerPersistence.get")(function* (namespace, id) {
-        yield* standalone;
+        const row = yield* getRow(namespace, id);
 
-        const rows =
-          yield* sql`SELECT payload, version, revoked FROM yielded_oauth_server WHERE namespace = ${namespace} AND grant_id = ${id}`;
-
-        if (rows.length === 0) return undefined;
-        if (rows.length !== 1) return yield* Unavailable.make({});
-        const row = yield* Schema.decodeUnknownEffect(Row)(rows[0]);
+        if (!row) return undefined;
         const record = yield* Schema.decodeEffect(codec)(row.payload);
 
         if (record.version !== row.version) return yield* Unavailable.make({});
@@ -133,10 +191,7 @@ const layer = Layer.effect(
         yield* standalone;
         const payload = yield* Schema.encodeEffect(codec)(record);
 
-        return yield* claim(
-          sql`INSERT INTO yielded_oauth_server (namespace, grant_id, version, revoked, expires_at_millis, payload) VALUES (${namespace}, ${id}, ${record.version}, ${record.status === "Revoked" ? 1 : 0}, ${record.expiresAtMillis}, ${payload})`,
-          sql`ON CONFLICT (namespace, grant_id) DO NOTHING RETURNING version`,
-        );
+        return yield* insert(namespace, id, record, payload, record.status === "Revoked" ? 1 : 0);
       }, failure),
       compareAndSet: Effect.fn("OAuthServerPersistence.compareAndSet")(function* (
         namespace,

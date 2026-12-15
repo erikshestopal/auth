@@ -47,10 +47,10 @@ Allow `oauth.paths.authorize` in your login flow's `OAuthReturnTargets`.
 | `GET /.well-known/oauth-authorization-server`   | Issuer and supported protocol metadata  |
 | `GET /.well-known/oauth-protected-resource/mcp` | Resource metadata                       |
 | `GET/POST /oauth/mcp/authorize`                 | Validate the request and obtain consent |
-| `POST /oauth/mcp/token`                         | Redeem a code or rotate a refresh token |
+| `POST /oauth/mcp/token`                         | Issue or refresh access tokens          |
 | `POST /oauth/mcp/revoke`                        | Revoke the token's grant                |
 
-All clients use S256 PKCE. Code redemption includes the original callback and
+Authorization code clients use S256 PKCE. Code redemption includes the original callback and
 `code_verifier`; token requests also identify the client and resource. Refresh may
 retain or reduce scopes. Request errors return 400, failed HTTP Basic authentication
 returns 401 with a challenge, and unavailable dependencies return 503.
@@ -114,6 +114,39 @@ EdDSA. Retain old public keys through the JWKS cache interval when rotating them
 Each assertion is single-use across server instances. A lost acknowledgment needs
 a fresh assertion; an uncertain token-issuance outcome still requires a new
 authorization flow.
+
+### Client credentials
+
+`OAuthServer.make` enables `client_credentials` when you supply
+`Authorization.authorizeClient`. Register confidential clients in `machineClients` or
+return administrator-managed registrations from `Clients.getMachine`. Keep machine
+client IDs separate from browser client IDs. Each registration requires `clientId`, a
+unique `registrationVersion`, nonempty `scopes`, and one credential: a static
+`clientSecret`, a `clientSecretDigest`, or a `clientAssertion`. Stored registrations
+accept only digests or inline public keys. Secret authentication defaults to Basic.
+Set `tokenEndpointAuthMethod: "client_secret_post"` for form secrets.
+
+Send `grant_type=client_credentials` and `resource` to the token endpoint. Omitting
+`scope` requests the registered scopes. `authorizeClient` receives `clientId`,
+`resource`, and `scopes`. Return `undefined` to deny issuance, or return a machine
+`subjectId`, the current `registrationVersion`, a subset of those scopes, and
+optional `claims`. The token endpoint issues only an access token. Change
+`registrationVersion` whenever credentials, scopes, or authority change. Verification
+checks the current registration on every request.
+
+Only machine grants require `Persistence.clientCredentials`. The SQL adapter runs
+authorization and grant insertion in one interactive transaction. D1 lacks interactive
+transactions, so the adapter supports only browser grants on D1. Enabling machine
+grants there fails at startup with `ConfigurationError`. For mutable policy,
+lock the relevant rows in `authorizeClient` with the same Effect `SqlClient` that the
+adapter uses. A separate connection or remote lookup cannot share that transaction.
+
+Machine access has `grantType: "client_credentials"`. Router middleware denies
+machine access unless you pass `{ allowClientCredentials: true }` as the second
+argument. For `HttpApi`, set `allowClientCredentials: true` on the group's or
+endpoint's `OAuthScope.Required` annotation. An endpoint requirement replaces the
+whole group requirement. Direct callers of `verify` must check `grantType`
+themselves.
 
 ### Authorizing token issuance
 
