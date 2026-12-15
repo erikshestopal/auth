@@ -221,12 +221,17 @@ const parameters = Effect.fnUntraced(function* (params: URLSearchParams) {
     "acr_values",
   ]);
 
-  const seen = new Set<string>();
+  const seen = new Map<string, string>();
 
   for (const [key, value] of params) {
     if (!recognized.has(key)) continue;
-    if (seen.has(key)) return yield* reject();
-    seen.add(key);
+    if (seen.has(key)) {
+      if (key !== "resource") return yield* reject();
+      if (seen.get(key) === value) continue;
+
+      return yield* reject("invalid_target");
+    }
+    seen.set(key, value);
     if (value !== "") entries[key] = value;
   }
 
@@ -1429,6 +1434,7 @@ const makeServer = <
                 `${config.origin}${paths.token}`,
               );
 
+              if (body.grant_type === undefined) return yield* reject();
               if (
                 (openId !== undefined &&
                   !config.refreshTokens &&
